@@ -1,0 +1,21 @@
+# Secrets — NEVER commit
+secrets.json
+.env
+*.key
+
+# Live runtime state (contains chat/user IDs)
+bot_state.json
+seen.json
+
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
