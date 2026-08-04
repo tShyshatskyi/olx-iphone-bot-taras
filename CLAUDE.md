@@ -35,7 +35,16 @@ venv\Scripts\python olx_bot.py scrape
 venv\Scripts\python olx_bot.py panel
 ```
 
-There is no test suite, linter, or build step.
+```bash
+# Filter/parser checks — no token, no network
+python test_filters.py
+
+# ... plus one real OLX request: proves the selectors still work and prints
+# exactly what would be posted to each topic
+python test_filters.py --live
+```
+
+There is no linter or build step.
 
 ## Architecture
 
@@ -55,7 +64,7 @@ out in < 1 second.
 ### AI Worker thread
 
 If `$ANTHROPIC_API_KEY` is set, `run()` starts a single `threading.Thread`
-(daemon, name `"ai-worker"`) **before** the main loop. It runs `_ai_worker(state)`
+(daemon, name `"ai-worker"`) **before** the main loop. It runs `_ai_worker()`
 in a loop forever.
 
 **Why asynchronous?**  
@@ -77,8 +86,8 @@ The worker edits the already-posted message by calling `editMessageText` with:
   every edit, otherwise Telegram removes the inline buttons.
 
 **State mutations from the worker:**  
-The worker does not mutate `state` directly. Any state access from the worker
-that requires thread safety uses `_state_lock` (a `threading.Lock`).
+The worker never touches `state` at all — everything it needs travels in the queue
+item. That is why there is no lock: don't add one, and don't pass `state` in.
 
 **Crash protection:**  
 The entire body of `_ai_worker`'s `while True` loop is wrapped in
@@ -135,9 +144,31 @@ Battery regex patterns recognise (case-insensitive):
   (a *wanted* term). The code deliberately strips bare `"лок"` out of
   `STOP_KEYWORDS` and re-adds only the safe `"icloud lock"` / `"заблокован"`.
   Preserve this logic when editing keyword lists.
-- **`REQUIRED_KEYWORDS` is currently unused** — `passes_filters()` only applies
-  stop words; it does not require neverlock keywords (sellers omit them, so it's
-  intentionally soft).
+- **Stop words alone cannot identify a model — `MODEL_*` regexes do.** OLX's `q-`
+  search is fuzzy: `"iphone 16 pro"` returns Samsung Galaxy S24, Pixel 9 Pro and
+  iPhone 14 Pro too, and the *same* ad comes back for several of the three
+  searches. Every entry in `SEARCHES` therefore carries a `model` regex, passed
+  into `passes_filters(l, MIN_PRICE_UAH, search["model"])`. Do not try to solve
+  this with stop words: `"pro max"` as a substring used to kill genuine listings
+  whose title lists trade-in models (`"iPhone 16 Pro … Обмін 15 16Pro max 17"`).
+  The negative lookahead in `MODEL_16_PRO` handles Pro Max without that damage.
+- **`seen` is shared by all three searches, so mark it per model.** The loop at
+  the end of each search adds only listings where `matches_model()` is true. Going
+  back to "mark everything on the page" re-breaks the iPhone 17 Pro topic: the
+  `iphone_17` search runs first, claims the Pro listings, and the Pro topic starves
+  (measured: 8 of 21 matches lost every pass).
+- **The search URL must carry `search[order]=created_at:desc`.** Without it OLX
+  sorts by relevance, and page 1 is not the newest listings — a monitor for *new*
+  ads then misses ~34 of the 47 freshest ones. It lives in `build_search_url()`.
+- **`REQUIRED_KEYWORDS` is currently unused** — `passes_filters()` applies stop
+  words and the model regex; it does not require neverlock keywords (sellers omit
+  them, so it's intentionally soft).
+- **Everything seller-controlled is `html.escape`d** before it goes into a
+  `parse_mode="HTML"` message (`format_listing`, `format_verdict_block`). One raw
+  `<` or `&` makes Telegram reject the send with 400 and the listing vanishes
+  silently. Claude's `reasoning` counts as untrusted text here too.
+- **`parse_listings()` deduplicates by id.** OLX repeats promoted ads on the same
+  page (4 of 52 measured); without this each one became two Telegram messages.
 - **`bot_state.json` is live state**, not a fixture — don't clear it casually or
   every existing listing will re-notify on the next run.
 - **AI worker is optional** — if `ANTHROPIC_API_KEY` is not set, the worker
@@ -159,7 +190,9 @@ Tuning knobs are module-level constants:
 | `olx_bot.py` | `FIRST_RUN_LIMIT` | Max listings posted on first run per model |
 | `olx_bot.py` | `MAX_AI_PER_PASS` | Max listings analysed by AI per pass |
 | `olx_bot.py` | `AI_INTER_DELAY` | Seconds between AI tasks (rate limiting) |
+| `olx_iphone_monitor.py` | `MODEL_16_PRO` / `MODEL_17` / `MODEL_17_PRO` | Which titles belong to which topic |
 
-Secrets come only from environment variables:
-- `TELEGRAM_BOT_TOKEN` (required)
-- `ANTHROPIC_API_KEY` (optional — enables AI analysis)
+Secrets:
+- `TELEGRAM_BOT_TOKEN` (required) — env var, or `secrets.json` `{"bot_token": "..."}`;
+  `load_token()` checks the env var first. See `secrets.json.example`.
+- `ANTHROPIC_API_KEY` (optional — enables AI analysis) — env var only.

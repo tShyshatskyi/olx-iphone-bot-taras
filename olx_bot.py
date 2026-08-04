@@ -44,6 +44,7 @@ import threading
 import time
 
 import requests
+from html import escape
 
 # Make emoji-safe console output on Windows (cp1251 console would crash on 📱).
 try:
@@ -59,11 +60,15 @@ from olx_iphone_monitor import (
     fetch_listing_details,
     parse_listings,
     passes_filters,
+    matches_model,
     parse_price,
     ask_claude_verdict,
     format_verdict_block,
     MIN_PRICE_UAH,
     MAX_PRICE_UAH,
+    MODEL_16_PRO,
+    MODEL_17,
+    MODEL_17_PRO,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,10 +79,17 @@ STATE_FILE = os.path.join(HERE, "bot_state.json")
 # ---------------------------------------------------------------------------
 
 # Newer models cost more, so each search gets its own max price. Adjust freely.
+# `model` is mandatory: OLX's fuzzy search returns Samsung/Pixel/other iPhones for
+# every one of these queries, and it returns the same ad for several of them. Without
+# a positive model check, ads land in the wrong topic and `seen` starves later
+# searches (measured: iPhone 17 Pro lost 8 of 21 matches every pass).
 SEARCHES = [
-    {"key": "iphone_16_pro", "name": "iPhone 16 Pro", "query": "iphone 16 pro", "max_price": 30000},
-    {"key": "iphone_17",     "name": "iPhone 17",     "query": "iphone 17",     "max_price": 42000},
-    {"key": "iphone_17_pro", "name": "iPhone 17 Pro", "query": "iphone 17 pro", "max_price": 46000},
+    {"key": "iphone_16_pro", "name": "iPhone 16 Pro", "query": "iphone 16 pro",
+     "max_price": 30000, "model": MODEL_16_PRO},
+    {"key": "iphone_17",     "name": "iPhone 17",     "query": "iphone 17",
+     "max_price": 42000, "model": MODEL_17},
+    {"key": "iphone_17_pro", "name": "iPhone 17 Pro", "query": "iphone 17 pro",
+     "max_price": 46000, "model": MODEL_17_PRO},
 ]
 
 # Display names of every topic ("folder"), including the two special ones.
@@ -103,10 +115,9 @@ AI_INTER_DELAY = 3      # seconds to sleep between AI analyses in the worker
 # ---------------------------------------------------------------------------
 
 # Each item: (chat_id: int, message_id: int, listing: dict)
+# The worker never touches `state`, so no lock is needed - everything it has to
+# know travels in the queue item.
 _ai_queue: queue.Queue = queue.Queue()
-
-# Protects state dict mutations that happen inside the worker thread.
-_state_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # TELEGRAM API
@@ -179,11 +190,14 @@ def save_state(s: dict) -> None:
 
 
 def format_listing(l: dict, prefix: str = "") -> str:
+    # Seller-controlled text goes into a parse_mode="HTML" message: a single "<"
+    # or "&" in a title makes Telegram reject the whole send with 400, and the
+    # listing disappears silently.
     return (
-        f"{prefix}📱 <b>{l['title']}</b>\n"
-        f"💰 {l['price_text']}\n"
-        f"🏷 {l.get('model_name', '')}\n"
-        f"🔗 {l['link']}"
+        f"{prefix}📱 <b>{escape(l['title'])}</b>\n"
+        f"💰 {escape(l['price_text'])}\n"
+        f"🏷 {escape(l.get('model_name', ''))}\n"
+        f"🔗 {escape(l['link'])}"
     )
 
 
@@ -290,7 +304,7 @@ def cmd_setup(state: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _ai_worker(state: dict) -> None:
+def _ai_worker() -> None:
     """
     Background daemon that consumes (_ai_queue) tasks and appends AI verdicts
     to already-posted Telegram messages via editMessageText.
@@ -376,7 +390,8 @@ def scrape_and_post(state: dict) -> None:
             continue
 
         matches = [l for l in listings
-                   if l["id"] not in seen and passes_filters(l, MIN_PRICE_UAH)]
+                   if l["id"] not in seen
+                   and passes_filters(l, MIN_PRICE_UAH, search["model"])]
 
         # Post cheapest first. Listings with no parseable price go last.
         matches.sort(key=lambda l: (parse_price(l["price_text"]) is None,
@@ -424,9 +439,13 @@ def scrape_and_post(state: dict) -> None:
 
             time.sleep(1)  # don't hit Telegram rate limits
 
-        # Mark ALL listings from this search as seen (even filtered ones).
+        # Mark this model's listings as seen, including the ones stop-words rejected.
+        # Listings for OTHER models must NOT be marked here: `seen` is shared across
+        # searches, the same ad appears in several of them, and marking it would
+        # starve the search that actually owns it.
         for l in listings:
-            seen.add(l["id"])
+            if matches_model(l, search["model"]):
+                seen.add(l["id"])
 
         if first_run:
             state["initialized_models"].append(search["key"])
@@ -608,9 +627,7 @@ def run(state: dict) -> None:
 
     # Start AI worker if API key is available
     if ANTHROPIC_API_KEY:
-        worker = threading.Thread(
-            target=_ai_worker, args=(state,), daemon=True, name="ai-worker"
-        )
+        worker = threading.Thread(target=_ai_worker, daemon=True, name="ai-worker")
         worker.start()
         print(f"[ai] worker started (model={__import__('olx_iphone_monitor').ANTHROPIC_MODEL})")
     else:

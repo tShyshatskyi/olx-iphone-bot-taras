@@ -23,6 +23,8 @@ import re
 import sys
 import time
 import urllib.parse
+from html import escape
+
 import requests
 from bs4 import BeautifulSoup
 
@@ -41,12 +43,14 @@ REQUIRED_KEYWORDS = ["neverlock", "неверлок", "невірлок"]
 # Слова-стоп: якщо є в назві/описі - оголошення пропускаємо
 EXCLUDE_KEYWORDS = [
     "запчастин", "розбит", "трещин", "тріщин", "битий", "не працює",
-    "на восстановление", "на відновлення", "донор", "дефект", "лок",  # "лок" ловить "icloud lock" тощо
+    "на восстановление", "на відновлення", "на деталі", "на детали",
+    "донор", "дефект", "лок",  # "лок" ловить "icloud lock" тощо
     "заблокован", "заблокований",
-    # Pro Max - інша (дорожча) модель; запит "... pro" ловить і "pro max", тож відсіюємо.
-    "pro max", "promax", "про макс", "промакс",
 ]
 # "неверлок" сам містить підрядок "лок" - прибираємо його зі стоп-слів окремо нижче
+# Pro Max тут свідомо НЕ фільтруємо підрядком: "pro max" вбивав живі оголошення, де
+# продавець перелічує моделі на обмін ("iPhone 16 Pro 128Gb ... Обмін 15 16Pro max 17").
+# Інша модель відсікається позитивною перевіркою MODEL_* нижче.
 
 # Аксесуари, а не сам телефон - здебільшого це чохли та захисне скло.
 # Ловляться за підрядком (напр. "чохл" ловить "чохол"/"чохли").
@@ -62,6 +66,14 @@ STOP_KEYWORDS = [w for w in EXCLUDE_KEYWORDS if w != "лок"]
 STOP_KEYWORDS.append("icloud lock")
 STOP_KEYWORDS.append("заблокован")
 STOP_KEYWORDS.extend(ACCESSORY_KEYWORDS)
+
+# Позитивна перевірка моделі. Пошук OLX нечіткий: за запитом "iphone 16 pro" він
+# повертає і Samsung Galaxy S24, і Pixel 9 Pro, і iPhone 14 Pro. Стоп-слів для цього
+# замало - треба вимагати саму модель у назві. Негативний lookahead відсікає Pro Max,
+# не чіпаючи оголошення, де Pro Max згадано лише в списку на обмін.
+MODEL_16_PRO = r"16\s*pro(?!\s*max)|16\s*про(?!\s*макс)"
+MODEL_17 = r"(?:iphone|айфон)\s*17(?!\s*(?:e|air|pro|про))"  # 17e і 17 Air - окремі моделі
+MODEL_17_PRO = r"17\s*pro(?!\s*max)|17\s*про(?!\s*макс)"
 
 # Приблизний URL пошуку OLX для телефонів. Регіон/категорію можна змінити.
 # base_url формується нижче програмно з SEARCH_QUERY і MAX_PRICE_UAH.
@@ -298,11 +310,13 @@ def format_verdict_block(verdict: dict) -> str:
     else:
         battery_line = "🔋 Батарея: не вказано - уточнити в продавця"
 
-    condition = verdict.get("condition", "невідомо")
-    reasoning = verdict.get("reasoning", "")
+    # Текст від моделі йде в повідомлення з parse_mode="HTML" - екрануємо,
+    # інакше один "<" у відповіді валить увесь editMessageText з 400.
+    condition = escape(str(verdict.get("condition", "невідомо")))
+    reasoning = escape(str(verdict.get("reasoning", "")))
 
     return (
-        f"\n\n🤖 Вердикт: {emoji} {v}\n"
+        f"\n\n🤖 Вердикт: {emoji} {escape(str(v))}\n"
         f"{battery_line}\n"
         f"📦 Стан: {condition}\n"
         f"💬 {reasoning}"
@@ -322,6 +336,10 @@ def build_search_url(query: str = SEARCH_QUERY,
     params = {
         "search[filter_float_price:from]": str(min_price),
         "search[filter_float_price:to]": str(max_price),
+        # Без цього OLX сортує за релевантністю, і сторінка 1 - це НЕ найновіші
+        # оголошення. Для монітора нового це головне: без сортування за датою
+        # ~34 з 47 найсвіжіших оголошень на сторінку 1 просто не потрапляють.
+        "search[order]": "created_at:desc",
         "currency": "UAH",
     }
     return url + "?" + urllib.parse.urlencode(params)
@@ -377,7 +395,9 @@ def parse_listings(html: str):
             }
         )
 
-    return listings
+    # OLX показує промо-оголошення двічі на одній сторінці (заміряно: 4 дублі з 52).
+    # Дедуплікуємо тут, бо інакше кожен дубль стає окремим повідомленням у Telegram.
+    return list({l["id"]: l for l in listings}.values())
 
 
 def parse_price(price_text: str):
@@ -386,8 +406,19 @@ def parse_price(price_text: str):
     return int(digits) if digits else None
 
 
-def passes_filters(listing: dict, min_price: int = MIN_PRICE_UAH) -> bool:
+def matches_model(listing: dict, model: str) -> bool:
+    """Чи це справді потрібна модель, а не інший телефон з нечіткої видачі OLX."""
+    return bool(re.search(model, listing["title"].lower()))
+
+
+def passes_filters(listing: dict, min_price: int = MIN_PRICE_UAH, model: str | None = None) -> bool:
+    """`model` - регулярка потрібної моделі (MODEL_16_PRO тощо). Якщо задана,
+    назва оголошення МУСИТЬ їй відповідати: пошук OLX нечіткий і підмішує чужі
+    телефони, а стоп-слова вміють лише викидати, а не підтверджувати модель."""
     text = (listing["title"] + " " + listing["price_text"]).lower()
+
+    if model and not matches_model(listing, model):
+        return False
 
     for stop_word in STOP_KEYWORDS:
         if stop_word in text:
@@ -455,13 +486,13 @@ def main():
 
     seen = load_seen()
     new_listings = [l for l in listings if l["id"] not in seen]
-    matching = [l for l in new_listings if passes_filters(l)]
+    matching = [l for l in new_listings if passes_filters(l, model=MODEL_16_PRO)]
 
     for listing in matching:
         message = (
-            f"📱 <b>{listing['title']}</b>\n"
-            f"💰 {listing['price_text']}\n"
-            f"🔗 {listing['link']}"
+            f"📱 <b>{escape(listing['title'])}</b>\n"
+            f"💰 {escape(listing['price_text'])}\n"
+            f"🔗 {escape(listing['link'])}"
         )
         send_telegram(message)
         time.sleep(1)  # не спамити Telegram API
