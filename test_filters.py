@@ -101,15 +101,41 @@ def test_verdict_block_escapes_html():
     assert "94% (з опису)" in block
 
 
-def live():
-    """Один реальний запит на OLX: чи живі селектори і що б реально запостилось."""
+def fetch_cards(name, query, maxp):
+    """OLX інколи віддає HTTP 200 зі сторінкою без жодної картки. Одна порожня
+    відповідь ще нічого не означає, тому пробуємо двічі; якщо порожньо і вдруге -
+    зберігаємо HTML, бо далі гадати немає сенсу, треба дивитись що прийшло."""
+    import time
     from olx_iphone_monitor import fetch_page
+
+    url = build_search_url(query, 18000, maxp)
+    html = ""
+    for attempt in (1, 2):
+        html = fetch_page(url)          # 4xx/5xx тут кинули б HTTPError самі
+        listings = parse_listings(html)
+        if listings:
+            return listings
+        print(f"  {name}: спроба {attempt} — 0 карток, повторюю…")
+        time.sleep(3)
+
+    with open("empty_page.html", "w", encoding="utf-8") as f:
+        f.write(html)
+    raise AssertionError(
+        f"{name}: 0 оголошень двічі поспіль (HTTP 200, {len(html)} байт).\n"
+        f"    Сторінку збережено в empty_page.html — відкрий її в браузері:\n"
+        f"    - нормальна видача OLX -> змінились селектори, див. parse_listings()\n"
+        f"    - капча / помилка / порожньо -> збій на боці OLX, просто повтори тест"
+    )
+
+
+def live():
+    """Реальні запити на OLX: чи живі селектори і що б реально запостилось."""
     searches = [("iPhone 16 Pro", "iphone 16 pro", 30000, MODEL_16_PRO),
                 ("iPhone 17", "iphone 17", 42000, MODEL_17),
                 ("iPhone 17 Pro", "iphone 17 pro", 46000, MODEL_17_PRO)]
     seen = set()
     for name, query, maxp, model in searches:
-        listings = parse_listings(fetch_page(build_search_url(query, 18000, maxp)))
+        listings = fetch_cards(name, query, maxp)
         posts = [l for l in listings
                  if l["id"] not in seen and passes_filters(l, 18000, model)]
         for l in listings:
@@ -118,7 +144,6 @@ def live():
         print(f"\n=== {name}: {len(listings)} на сторінці -> запостить {len(posts)} ===")
         for l in posts[:5]:
             print(f"  {l['price_text']:24} {l['title'][:60]}")
-        assert listings, f"{name}: 0 оголошень - селектори OLX змінились, див. parse_listings()"
 
 
 if __name__ == "__main__":

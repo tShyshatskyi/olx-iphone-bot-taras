@@ -389,6 +389,15 @@ def scrape_and_post(state: dict) -> None:
             print(f"[scrape] {search['name']}: fetch failed: {e}")
             continue
 
+        # OLX occasionally answers 200 with a page that has no listing cards at
+        # all. That is not evidence of anything, so don't act on it: falling
+        # through would mark the model "initialized" on an empty baseline, and
+        # the next healthy pass would then dump the entire page at once instead
+        # of FIRST_RUN_LIMIT. Next pass is 5 minutes away; just skip.
+        if not listings:
+            print(f"[scrape] {search['name']}: empty page, skipping this pass")
+            continue
+
         matches = [l for l in listings
                    if l["id"] not in seen
                    and passes_filters(l, MIN_PRICE_UAH, search["model"])]

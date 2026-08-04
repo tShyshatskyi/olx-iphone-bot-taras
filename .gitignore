@@ -7,6 +7,9 @@ secrets.json
 bot_state.json
 seen.json
 
+# Debug dump written by test_filters.py --live when OLX returns an empty page
+empty_page.html
+
 # Python
 venv/
 __pycache__/
