@@ -1,0 +1,56 @@
+# Одноразова перевірка: чи віддає OLX сторінки раннеру GitHub.
+#
+# Раннери GitHub сидять на IP-адресах Azure, з яких скрейплять пів світу, тому
+# OLX цілком може їх різати. Це треба знати ДО того, як переносити бота
+# в Actions, а не після.
+#
+# Запускається тільки вручну: Actions -> olx-reachability -> Run workflow.
+name: olx-reachability
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      # Той самий тест, що й локально. Впаде, якщо OLX віддасть порожню
+      # сторінку двічі поспіль, і збереже HTML у empty_page.html.
+      - name: Чи віддає OLX видачу
+        run: python test_filters.py --live
+
+      # Рейтинг продавця живе на іншому хості, тож перевіряємо окремо.
+      - name: Чи віддає API рейтингів
+        run: |
+          python - <<'PY'
+          import requests
+          UUID = "e3c958f8-1433-42b3-b581-2cb9054966f9"
+          url = f"https://rating-cdn.css.olx.io/ratings/v1/public/olxua/user/{UUID}/eligibleClusters?includeScores=true"
+          r = requests.get(url, timeout=20, headers={"Accept": "application/json"})
+          print("HTTP", r.status_code, len(r.text), "байт")
+          clusters = r.json().get("clusters") or []
+          score = clusters[0]["scoreDetails"] if clusters else None
+          assert score, f"порожня відповідь: {r.text[:200]}"
+          print("оцінка:", score["value"], "| оцінок:", score["ratings"]["validCount"])
+          PY
+
+      # Корисно у звіті: з якої країни ходив раннер.
+      - name: Звідки ходив раннер
+        if: always()
+        run: curl -s https://ipinfo.io/json || true
+
+      - name: Зберегти порожню сторінку, якщо тест упав
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: empty_page
+          path: empty_page.html
+          if-no-files-found: ignore
